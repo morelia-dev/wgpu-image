@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    mem,
-    ops::{Deref, DerefMut},
-};
+use std::{borrow::Cow, mem};
 
 pub use wgpu::{AddressMode, FilterMode};
 use wgpu::{
@@ -29,15 +25,11 @@ pub type SurfaceUnit = f32;
 /// Represents a coordinate on a surface, where `(0.0, 0.0)` is the center and `(1.0, 1.0)` is the top-right.
 pub type SurfaceCoord = [SurfaceUnit; 2];
 
-/// Unit used to represent length across a texture. `1.0` corresponds to one length of the texture along each respective axis.
-pub type TextureUnit = f32;
+/// Unit used to measure sample distance across a texture. `1.0` corresponds to one length of the texture along each respective axis.
+pub type SampleUnit = f32;
 
-/// Represents a coordinate on a texture, where `(0.0, 0.0)` is the top-left and `(1.0, 1.0)` is the bottom-right.
-pub type TextureCoord = [TextureUnit; 2];
-
-const IMAGE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Bgra8UnormSrgb;
-
-const BUFFER_USAGES_VERTEX: BufferUsages = BufferUsages::COPY_DST.union(BufferUsages::VERTEX);
+/// Represents a coordinate to sample from on a texture, where `(0.0, 0.0)` is the top-left and `(1.0, 1.0)` is the bottom-right.
+pub type SampleCoord = [SampleUnit; 2];
 
 /// Converts RGBA image buffer to vector of BGRA pixels.
 fn rgba_to_bgra(mut image: RgbaImage) -> Vec<u8> {
@@ -47,9 +39,6 @@ fn rgba_to_bgra(mut image: RgbaImage) -> Vec<u8> {
 
     image.into_vec()
 }
-
-// Bind group contains `texture2d` at binding zero.
-const TEXTURE_BINDING: u32 = 0;
 
 /// Handle to an Rgba8 Texture on the GPU.
 #[derive(Clone, Debug)]
@@ -161,48 +150,13 @@ impl AsRef<Image> for Image {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct SurfaceQuad(pub [SurfaceCoord; 4]);
-
-impl SurfaceQuad {
-    /// Quad that covers the entire surface.
-    pub const FULL: SurfaceQuad = SurfaceQuad([[-1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]);
-}
-
-impl Deref for SurfaceQuad {
-    type Target = [SurfaceCoord; 4];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for SurfaceQuad {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct TextureQuad(pub [TextureCoord; 4]);
-
-impl TextureQuad {
-    /// Quad that samples an entire image.
-    pub const FULL: TextureQuad = TextureQuad([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
-}
-
-impl Deref for TextureQuad {
-    type Target = [TextureCoord; 4];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for TextureQuad {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
+/// Renderer capable of drawing image quads to a given [`RenderPass`].
+#[derive(Debug)]
+pub struct ImageRenderer {
+    sampler_bind_group: BindGroup,
+    render_pipeline: RenderPipeline,
+    buffer_vertex: Buffer,
+    prepared: Vec<BindGroup>,
 }
 
 use bytemuck::{Pod, Zeroable};
@@ -214,13 +168,7 @@ struct ImageVertex {
     uvs: [f32; 2],
 }
 
-impl ImageVertex {
-    const VERTEX_BUFFER_LAYOUT: VertexBufferLayout<'static> = VertexBufferLayout {
-        array_stride: mem::size_of::<ImageVertex>() as BufferAddress,
-        step_mode: VertexStepMode::Vertex,
-        attributes: &vertex_attr_array![0 => Float32x2, 1 => Float32x2],
-    };
-}
+impl ImageVertex {}
 
 pub struct ImageRendererDesc<L> {
     pub label: L,
@@ -230,16 +178,21 @@ pub struct ImageRendererDesc<L> {
 
 type QuadVertices = [ImageVertex; 6];
 
+const IMAGE_TEXTURE_FORMAT: TextureFormat = TextureFormat::Bgra8UnormSrgb;
+
+const BUFFER_USAGES_VERTEX: BufferUsages = BufferUsages::COPY_DST.union(BufferUsages::VERTEX);
+
+const VERTEX_BUFFER_LAYOUT: VertexBufferLayout<'static> = VertexBufferLayout {
+    array_stride: mem::size_of::<ImageVertex>() as BufferAddress,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &vertex_attr_array![0 => Float32x2, 1 => Float32x2],
+};
+
+// Bind group contains `sampler` at binding zero.
 const SAMPLER_BINDING: u32 = 0;
 
-/// A renderer capable of rendering quads with images on them to the screen.
-#[derive(Debug)]
-pub struct ImageRenderer {
-    sampler_bind_group: BindGroup,
-    render_pipeline: RenderPipeline,
-    buffer_vertex: Buffer,
-    prepared: Vec<BindGroup>,
-}
+// Bind group contains `texture2d` at binding zero.
+const TEXTURE_BINDING: u32 = 0;
 
 impl ImageRenderer {
     /// Creates a new [`ImageRenderer`].
@@ -318,7 +271,7 @@ impl ImageRenderer {
             module: &shader_module,
             entry_point: Some("vs_main"),
             compilation_options: PipelineCompilationOptions::default(),
-            buffers: &[Some(ImageVertex::VERTEX_BUFFER_LAYOUT)],
+            buffers: &[Some(VERTEX_BUFFER_LAYOUT)],
         };
         let primitive = PrimitiveState {
             topology: PrimitiveTopology::TriangleList,
@@ -368,6 +321,16 @@ impl ImageRenderer {
     }
 }
 
+/// Four vertices representing a quad on the surface.
+///
+/// The quad is drawn using two triangles. The vertices of the triangles are indices `[0, 1, 2]` and `[1, 2, 3]`. This means that vertices each pair of vertices `(0, 3)` and `(1, 2)` should be in opposite corners.
+pub type SurfaceQuad = [SurfaceCoord; 4];
+
+/// Four coordinates representing a quad to sample from an image.
+///
+/// The quad is drawn using two triangles. The vertices of the triangles are indices `[0, 1, 2]` and `[1, 2, 3]`. This means that vertices each pair of vertices `(0, 3)` and `(1, 2)` should be in opposite corners.
+pub type SampleQuad = [SampleCoord; 4];
+
 /// Describes an instance of an image to render to the screen.
 #[derive(Clone, Copy, Debug)]
 pub struct Instance<'tex> {
@@ -376,7 +339,7 @@ pub struct Instance<'tex> {
     /// Vertices of the image on the surface.
     pub vertices: SurfaceQuad,
     /// Coordinates to sample from the image.
-    pub uvs: TextureQuad,
+    pub uvs: SampleQuad,
 }
 
 /// Returns instance vertices in the correct format to be written to vertex buffer.
@@ -398,10 +361,11 @@ fn format_instance_verts(instance: &Instance<'_>) -> [ImageVertex; 6] {
         uvs: instance.uvs[3].into(),
     };
 
-    [tr, tl, bl, bl, br, tr]
+    [tr, tl, bl, tr, bl, br]
 }
 
 impl ImageRenderer {
+    /// Prepares the given instances to be drawn in subsequent calls to [`ImageRenderer::render`].
     pub fn prepare<'img, I>(&mut self, device: &Device, queue: &Queue, instances: I)
     where
         I: IntoIterator<Item = Instance<'img>>,
@@ -431,7 +395,7 @@ impl ImageRenderer {
         queue.write_buffer(&self.buffer_vertex, 0, bytemuck::cast_slice(&vertices));
     }
 
-    /// Draws the provided instances in order using the provided render pass.
+    /// Draws the prepared instances in order using the provided render pass.
     pub fn render<'tex>(&self, pass: &mut RenderPass<'_>) {
         // Draw instances in order.
         pass.set_pipeline(&self.render_pipeline);
